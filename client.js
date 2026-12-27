@@ -16,8 +16,8 @@ window.__ModuleLoader__.load({
       .dtm-btn { display:inline-flex; align-items:center; justify-content:center; gap:6px; height:32px; padding:0 12px; border:0.5px solid var(--dsw-alias-border-l2); border-radius:8px; background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); font:inherit; font-size:13px; cursor:pointer; }
       .dtm-btn:hover { background:var(--dsw-alias-bg-layer-2); }
       .dtm-btn:disabled { opacity:.5; cursor:default; }
-      .dtm-btn-primary { border-color:transparent; background:var(--dsw-alias-brand-primary); color:#fff; }
-      .dtm-btn-primary:hover { filter:brightness(1.05); background:var(--dsw-alias-brand-primary); }
+      .dtm-btn-primary { border-color:transparent; background:var(--dsw-alias-button-primary-fill); color:var(--dsw-alias-label-primary-foreground); }
+      .dtm-btn-primary:hover { background:var(--dsw-alias-button-primary-hover); }
       .dtm-btn-danger { color:var(--dsw-alias-state-error-primary); }
       .dtm-btn-sm { height:28px; padding:0 10px; font-size:12px; }
       .dtm-list { display:flex; flex-direction:column; gap:10px; margin:0; padding:0; list-style:none; }
@@ -67,21 +67,11 @@ window.__ModuleLoader__.load({
       disabled: '已停用',
     }
 
-    function apiBase() {
-      const transport = window.__DSH_TRANSPORT__
-      if (transport && typeof transport.streamBaseUrl === 'string') {
-        const raw = transport.streamBaseUrl.replace(/^ws(s?):/i, 'http$1:')
-        if (/^https?:/i.test(raw)) {
-          try { return new URL(raw).origin } catch { /* fall through */ }
-        }
-      }
-      if (typeof location !== 'undefined' && /^https?:$/i.test(location.protocol)) return location.origin
-      return ''
-    }
-
+    // 始终用同源相对路径：Web 端走当前 http(s) origin，Desktop 端
+    // dsh-app://app 由协议处理器转发到 Host（带认证）。不要用
+    // __DSH_TRANSPORT__.streamBaseUrl 拼绝对地址，否则会跨源触发 CORS。
     function apiUrl(path) {
-      const base = apiBase()
-      return base ? new URL(path, base).toString() : path
+      return path
     }
 
     function RobotIcon({ size = 22 }) {
