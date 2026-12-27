@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="DingTalk multi-bot">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2f8cff"/>
+      <stop offset="1" stop-color="#1456d9"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="15" fill="url(#g)"/>
+  <rect x="14" y="18" width="36" height="26" rx="9" fill="#fff" fill-opacity=".96"/>
+  <circle cx="25" cy="31" r="3.2" fill="#1456d9"/>
+  <circle cx="39" cy="31" r="3.2" fill="#1456d9"/>
+  <path d="M25 38c4 3.4 10 3.4 14 0" fill="none" stroke="#1456d9" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M32 18v-5" stroke="#fff" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="32" cy="11" r="3" fill="#fff"/>
+  <path d="M22 48l-4 5M42 48l4 5" stroke="#fff" stroke-width="3" stroke-linecap="round"/>
+</svg>

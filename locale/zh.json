@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "钉钉多机器人",
+    "description": "同时接入多个钉钉机器人；每个机器人可指定工作区、会话和独立人设，消息经钉钉 Stream 模式收发。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}
