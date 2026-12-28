@@ -1,24 +1,45 @@
 /**
  * DingTalk multi-bot host plugin.
  *
- * Each configured robot runs its own DingTalk Stream (WebSocket) connection. An inbound
- * text message is routed to the session selected for that robot, with the robot's persona
- * registered as an agent-scoped system prompt section. The assistant's final text for the
- * turn is sent back through the message's sessionWebhook, or the DingTalk OpenAPI when the
- * webhook is unavailable.
+ * Each configured robot runs its own DingTalk Stream (WebSocket) connection. Inbound
+ * text, image, file and rich-text messages are routed to the session selected for that
+ * robot, with the robot's persona registered as an agent-scoped system prompt section.
+ * Images and files are downloaded through DingTalk's messageFiles/download API and
+ * admitted into DSH's attachment store before the turn is submitted to the agent.
+ * The assistant's final text is sent back through the message's sessionWebhook, or the
+ * DingTalk OpenAPI when the webhook is unavailable.
  */
 import { createHash, randomBytes } from 'node:crypto'
-import { stat } from 'node:fs/promises'
-import { isAbsolute, normalize, resolve } from 'node:path'
+import { readFile, stat } from 'node:fs/promises'
+import { basename, extname, isAbsolute, normalize, resolve } from 'node:path'
 
 const API_BASE = 'https://api.dingtalk.com'
 const OPEN_URL = `${API_BASE}/v1.0/gateway/connections/open`
 const TOKEN_URL = `${API_BASE}/v1.0/oauth2/accessToken`
+const MEDIA_DOWNLOAD_URL = `${API_BASE}/v1.0/robot/messageFiles/download`
 const ROBOT_TOPIC = '/v1.0/im/bot/messages/get'
 const CREDENTIAL_SCOPE = 'dingtalk-multi'
 const MAX_REPLY_CHARS = 3500
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000
 const SEEN_LIMIT = 200
+const DEFAULT_MAX_MEDIA_BYTES = 20 * 1024 * 1024
+const DEFAULT_MAX_MEDIA_ITEMS = 10
+const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+const EXTENSION_MIME = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp', '.gif': 'image/gif',
+  '.pdf': 'application/pdf', '.txt': 'text/plain', '.md': 'text/markdown',
+  '.csv': 'text/csv', '.json': 'application/json', '.xml': 'application/xml',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.zip': 'application/zip', '.rar': 'application/x-rar-compressed',
+  '.7z': 'application/x-7z-compressed', '.mp3': 'audio/mpeg',
+  '.mp4': 'video/mp4', '.mov': 'video/quicktime',
+}
 
 function sleep(ms, signal) {
   return new Promise((resolve, reject) => {
@@ -69,20 +90,122 @@ function textOfBlocks(blocks) {
     .join('')
 }
 
-function extractInboundText(payload) {
-  if (!payload || typeof payload !== 'object') return { text: '', supported: false }
-  if (payload.msgtype === 'text' && typeof payload.text?.content === 'string') {
-    return { text: payload.text.content.trim(), supported: true }
+function cleanName(value, fallback) {
+  const name = basename(String(value ?? '').replace(/\\/g, '/').trim())
+  return name && name !== '.' && name !== '..' ? name.slice(0, 160) : fallback
+}
+
+function firstString(value, keys) {
+  if (!value || typeof value !== 'object') return ''
+  for (const key of keys) {
+    const item = value[key]
+    if (typeof item === 'string' && item.trim()) return item.trim()
   }
-  if (payload.msgtype === 'richText' && Array.isArray(payload.content?.richText)) {
-    const parts = []
-    for (const item of payload.content.richText) {
-      if (typeof item?.text === 'string') parts.push(item.text)
-      else if (item?.type === 'picture' || item?.downloadCode) parts.push('[图片]')
+  return ''
+}
+
+function detectImageMediaType(data) {
+  if (data.length < 12) return undefined
+  if (data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47) return 'image/png'
+  if (data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg'
+  if (data[0] === 0x47 && data[1] === 0x49 && data[2] === 0x46 && data[3] === 0x38) return 'image/gif'
+  if (Buffer.from(data.subarray(0, 4)).toString('ascii') === 'RIFF'
+    && Buffer.from(data.subarray(8, 12)).toString('ascii') === 'WEBP') return 'image/webp'
+  return undefined
+}
+
+function inferMediaType(data, contentType, name) {
+  const sniffed = detectImageMediaType(data)
+  if (sniffed) return sniffed
+  const declared = String(contentType ?? '').split(';')[0].trim().toLowerCase()
+  if (IMAGE_MEDIA_TYPES.has(declared)) return declared
+  return EXTENSION_MIME[extname(name).toLowerCase()] || declared || 'application/octet-stream'
+}
+
+/**
+ * Parse a DingTalk Stream callback into an ordered list of text and media intents.
+ * richText messages keep their original interleaved order.
+ */
+function parseInboundContent(payload) {
+  if (!payload || typeof payload !== 'object') return { parts: [], supported: false }
+  const msgtype = String(payload.msgtype ?? '').toLowerCase()
+  const parts = []
+  const addMedia = (code, name, kind) => {
+    const downloadCode = String(code ?? '').trim()
+    if (!downloadCode) return
+    parts.push({ type: 'media', kind, downloadCode, name: cleanName(name, kind === 'image' ? 'image' : 'file') })
+  }
+  if (msgtype === 'text') {
+    const content = firstString(payload.text, ['content'])
+    if (content) parts.push({ type: 'text', text: content.trim() })
+    return { parts, supported: true }
+  }
+  if (msgtype === 'picture' || msgtype === 'image') {
+    const content = payload.content ?? {}
+    addMedia(firstString(content, ['downloadCode', 'pictureDownloadCode']), 'image', 'image')
+    return { parts, supported: true }
+  }
+  if (msgtype === 'file') {
+    const content = payload.content ?? {}
+    addMedia(
+      firstString(content, ['downloadCode', 'fileDownloadCode']),
+      firstString(content, ['fileName', 'filename', 'name']) || 'file',
+      'file',
+    )
+    return { parts, supported: true }
+  }
+  if (msgtype === 'richtext') {
+    const items = Array.isArray(payload.content?.richText) ? payload.content.richText : []
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue
+      const type = String(item.type ?? 'text').toLowerCase()
+      const code = firstString(item, ['downloadCode', 'pictureDownloadCode'])
+      if (code && (type === 'picture' || type === 'image' || type === 'file')) {
+        addMedia(code, firstString(item, ['fileName', 'name']) || (type === 'file' ? 'file' : 'image'),
+          type === 'file' ? 'file' : 'image')
+      } else if (typeof item.text === 'string' && item.text.trim()) {
+        parts.push({ type: 'text', text: item.text.trim() })
+      } else if (code) {
+        addMedia(code, 'image', 'image')
+      }
     }
-    return { text: parts.join('').trim(), supported: true }
+    return { parts, supported: true }
   }
-  return { text: '', supported: false }
+  if (msgtype === 'audio' || msgtype === 'video') {
+    const content = payload.content ?? {}
+    const recognition = firstString(content, ['recognition', 'text'])
+    if (recognition) parts.push({ type: 'text', text: recognition.trim() })
+    addMedia(firstString(content, ['downloadCode', 'fileDownloadCode']),
+      firstString(content, ['fileName', 'name']) || (msgtype === 'audio' ? 'voice' : 'video'), 'file')
+    return { parts, supported: true }
+  }
+  return { parts: [], supported: false }
+}
+
+async function readBoundedBytes(response, maxBytes) {
+  const declared = Number(response.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new Error(`附件大小 ${Math.ceil(declared / 1024 / 1024)} MB 超过限制 ${Math.ceil(maxBytes / 1024 / 1024)} MB`)
+  }
+  const reader = response.body?.getReader()
+  if (!reader) return Buffer.from(await response.arrayBuffer())
+  const chunks = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel()
+        throw new Error(`附件超过限制 ${Math.ceil(maxBytes / 1024 / 1024)} MB`)
+      }
+      chunks.push(Buffer.from(value))
+    }
+  } finally {
+    reader.releaseLock?.()
+  }
+  return Buffer.concat(chunks)
 }
 
 /** Split a long reply on paragraph or line boundaries, falling back to a hard cut. */
@@ -358,6 +481,90 @@ class DingTalkApi {
       msgParam,
     })
   }
+
+  async getAttachment(downloadCode, name, maxBytes = DEFAULT_MAX_MEDIA_BYTES, localPath) {
+    if (localPath) {
+      try {
+        return { data: await readFile(localPath), name: cleanName(name, 'file'), mediaType: 'application/octet-stream' }
+      } catch {
+        // Fall through to DingTalk download when the local byte path is unavailable.
+      }
+    }
+    const body = await this.post('/v1.0/robot/messageFiles/download', {
+      robotCode: this.robot.appKey,
+      downloadCode,
+    })
+    const url = String(body.downloadUrl ?? body.data?.downloadUrl ?? '').trim()
+    if (!url) throw new Error('钉钉未返回附件下载地址')
+    const parsed = new URL(url)
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new Error(`钉钉附件下载地址协议不支持：${parsed.protocol}`)
+    }
+    const response = await fetch(parsed, { signal: AbortSignal.timeout(60000) })
+    if (!response.ok) throw new Error(`下载钉钉附件失败 (${response.status})`)
+    const data = await readBoundedBytes(response, maxBytes)
+    if (data.length === 0) throw new Error('钉钉附件内容为空')
+    const mediaType = inferMediaType(data, response.headers.get('content-type'), name)
+    return { data, name: cleanName(name, 'file'), mediaType }
+  }
+
+  async legacyToken() {
+    const response = await fetch(
+      `https://oapi.dingtalk.com/gettoken?appkey=${encodeURIComponent(this.robot.appKey)}&appsecret=${encodeURIComponent(this.secret)}`,
+      { signal: AbortSignal.timeout(20000) },
+    )
+    const body = await response.json().catch(() => ({}))
+    if (!response.ok || body.errcode !== 0 || !body.access_token) {
+      throw new Error(`获取钉钉 legacy accessToken 失败: ${body.errmsg ?? response.status}`)
+    }
+    return body.access_token
+  }
+
+  async uploadMedia(data, name, mediaType) {
+    const token = await this.legacyToken()
+    const type = IMAGE_MEDIA_TYPES.has(mediaType) ? 'image' : 'file'
+    const form = new FormData()
+    form.append('media', new Blob([data], { type: mediaType || 'application/octet-stream' }), name)
+    const response = await fetch(
+      `https://oapi.dingtalk.com/media/upload?access_token=${encodeURIComponent(token)}&type=${type}`,
+      { method: 'POST', body: form, signal: AbortSignal.timeout(60000) },
+    )
+    const text = await response.text()
+    let body
+    try {
+      body = text ? JSON.parse(text) : {}
+    } catch {
+      body = { raw: text }
+    }
+    if (!response.ok || body.errcode !== 0 || !body.media_id) {
+      throw new Error(`钉钉上传附件失败 (${response.status}): ${body.errmsg ?? body.message ?? text}`)
+    }
+    return { mediaId: String(body.media_id) }
+  }
+
+  async sendMedia(inbound, uploaded, name, isImage) {
+    const mediaId = String(uploaded.mediaId ?? '').trim()
+    const msgKey = isImage ? 'sampleImageMsg' : 'sampleFile'
+    const msgParam = isImage
+      ? JSON.stringify({ photoURL: mediaId })
+      : JSON.stringify({ mediaId, fileName: name, fileType: extname(name).replace(/^\./, '').toLowerCase() })
+    if (inbound.conversationType === '1') {
+      if (!inbound.senderStaffId) throw new Error('单聊消息缺少 senderStaffId，无法通过接口发送附件')
+      return await this.post('/v1.0/robot/oToMessages/batchSend', {
+        robotCode: this.robot.appKey,
+        userIds: [inbound.senderStaffId],
+        msgKey,
+        msgParam,
+      })
+    }
+    if (!inbound.conversationId) throw new Error('群聊消息缺少 conversationId，无法通过接口发送附件')
+    return await this.post('/v1.0/robot/groupMessages/send', {
+      robotCode: this.robot.appKey,
+      openConversationId: inbound.conversationId,
+      msgKey,
+      msgParam,
+    })
+  }
 }
 
 export const name = 'dingtalk-multi'
@@ -368,6 +575,7 @@ export const inject = [
   'workspaceRegistry',
   'credentials',
   'configEditor',
+  'attachments',
 ]
 
 /**
@@ -560,6 +768,8 @@ export function apply(ctx, config = {}) {
     if (pending.turn !== undefined) pendingByTurn.delete(`${pending.agentId}:${pending.turn}`)
     pending.resolve({
       parts: pending.parts,
+      attachments: pending.attachments,
+      deliverables: pending.deliverables,
       error: pending.error,
       outcome,
     })
@@ -572,6 +782,8 @@ export function apply(ctx, config = {}) {
         messageId,
         turn: undefined,
         parts: [],
+        attachments: [],
+        deliverables: [],
         error: undefined,
         done: false,
         timer: undefined,
@@ -594,8 +806,108 @@ export function apply(ctx, config = {}) {
     return next
   }
 
+  function mediaConfig(robot) {
+    const maxBytes = Number(robot?.maxMediaBytes) > 0
+      ? Math.min(Number(robot.maxMediaBytes), 50 * 1024 * 1024)
+      : DEFAULT_MAX_MEDIA_BYTES
+    const maxItems = Number(robot?.maxMediaItems) > 0
+      ? Math.min(Math.floor(Number(robot.maxMediaItems)), 20)
+      : DEFAULT_MAX_MEDIA_ITEMS
+    return { maxBytes, maxItems }
+  }
+
+  async function admitMedia(robot, secret, parsed) {
+    const mediaParts = parsed.parts.filter(part => part.type === 'media')
+    if (mediaParts.length === 0) return { content: [], errors: [], downloadable: true }
+    const { maxBytes, maxItems } = mediaConfig(robot)
+    if (mediaParts.length > maxItems) {
+      throw new Error(`单条消息最多支持 ${maxItems} 个附件（本次 ${mediaParts.length} 个）`)
+    }
+    let api = apis.get(robot.id)
+    if (!api) {
+      api = new DingTalkApi(robot, secret, log)
+      apis.set(robot.id, api)
+    }
+    const store = ctx.attachments
+    const hasImageStore = typeof store?.saveImage === 'function'
+    const hasFileStore = typeof store?.saveFile === 'function'
+    const content = []
+    const errors = []
+    let downloadable = true
+    for (const part of mediaParts) {
+      let file
+      try {
+        file = await api.getAttachment(part.downloadCode, part.name, maxBytes)
+      } catch (error) {
+        errors.push(`${part.name} 下载失败：${errorText(error)}`)
+        continue
+      }
+      const isImage = IMAGE_MEDIA_TYPES.has(file.mediaType)
+      if (isImage && hasImageStore) {
+        try {
+          const ref = await store.saveImage({
+            data: file.data,
+            mediaType: file.mediaType,
+            name: file.name,
+          })
+          content.push({ type: 'image', attachment: ref })
+          continue
+        } catch (error) {
+          errors.push(`${file.name} 保存图片失败：${errorText(error)}`)
+          continue
+        }
+      }
+      if (hasFileStore) {
+        try {
+          const ref = await store.saveFile({ data: file.data, name: file.name })
+          content.push({ type: 'file', attachment: ref })
+          continue
+        } catch (error) {
+          errors.push(`${file.name} 保存文件失败：${errorText(error)}`)
+          continue
+        }
+      }
+      downloadable = false
+      errors.push(`${file.name}（${file.mediaType}）无法作为图片或文件写入 DSH 附件库`)
+    }
+    return { content, errors, downloadable }
+  }
+
+  async function readAttachmentBytes(attachment) {
+    const store = ctx.attachments
+    if (!attachment?.attachmentId || !store) return undefined
+    const isImage = IMAGE_MEDIA_TYPES.has(attachment.mediaType)
+    if (!isImage) {
+      const path = store.fileHostPath?.(attachment)
+      if (path) return { data: await readFile(path), name: cleanName(attachment.name, 'file'), mediaType: 'application/octet-stream' }
+      if (typeof store.readFileStream === 'function') {
+        const chunks = []
+        for await (const chunk of store.readFileStream(attachment)) chunks.push(Buffer.from(chunk))
+        return { data: Buffer.concat(chunks), name: cleanName(attachment.name, 'file'), mediaType: 'application/octet-stream' }
+      }
+    }
+    if (isImage) {
+      const path = store.imageHostPath?.(attachment)
+      if (path) return { data: await readFile(path), name: cleanName(attachment.name, 'image'), mediaType: attachment.mediaType }
+      const stored = await store.readImage?.(attachment)
+      if (stored?.data) return { data: Buffer.from(stored.data), name: cleanName(attachment.name, 'image'), mediaType: attachment.mediaType }
+    }
+    return undefined
+  }
+
+  /** DingTalk's markdown renderer turns local ![](C:/...) into a blank image placeholder. */
+  function stripLocalMarkdown(text) {
+    const clean = String(text ?? '')
+      .replace(/!\[([^\]]*)\]\(<([^>]+)>\)/g, (_, _alt, url) => isAbsolute(url.trim()) ? '' : `![${_alt}](<${url}>)`)
+      .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (match, alt, url) => isAbsolute(url.trim()) ? '' : match)
+      .replace(/\[([^\]]+)\]\(([A-Za-z]:[\\/][^)\s]+|\/[^)\s]+)\)/g, (_, label) => label)
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+    return clean
+  }
+
   async function sendReply(robot, inbound, secret, text) {
-    const chunks = splitReply(text)
+    const chunks = splitReply(stripLocalMarkdown(text))
     if (chunks.length === 0) return
     const title = (robot.name || '钉钉机器人').slice(0, 20)
     const webhook = typeof inbound.sessionWebhook === 'string' ? inbound.sessionWebhook : ''
@@ -629,6 +941,19 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  async function sendOutboundMedia(robot, inbound, secret, files) {
+    let api = apis.get(robot.id)
+    if (!api) {
+      api = new DingTalkApi(robot, secret, log)
+      apis.set(robot.id, api)
+    }
+    for (const file of files) {
+      const isImage = IMAGE_MEDIA_TYPES.has(file.mediaType)
+      const uploaded = await api.uploadMedia(file.data, file.name, file.mediaType)
+      await api.sendMedia(inbound, uploaded, file.name, isImage)
+    }
+  }
+
   async function processInbound(robot, secret, payload) {
     if (stopped) return
     const msgId = String(payload.msgId ?? payload.messageId ?? '')
@@ -642,16 +967,46 @@ export function apply(ctx, config = {}) {
       const first = robotSeen.values().next().value
       if (first !== undefined) robotSeen.delete(first)
     }
-    const { text, supported } = extractInboundText(payload)
-    if (!supported) {
+    const parsed = parseInboundContent(payload)
+    if (!parsed.supported || parsed.parts.length === 0) {
       try {
-        await sendReply(robot, payload, secret, '当前版本只处理文本消息；图片、文件和语音消息暂未接入。')
+        await sendReply(robot, payload, secret, '当前版本支持文本、图片和文件消息；其它消息类型暂未接入。')
       } catch (error) {
         log('warn', `[${robot.id}] 发送不支持提示失败: ${errorText(error)}`)
       }
       return
     }
-    if (!text) return
+    const textParts = parsed.parts.filter(part => part.type === 'text').map(part => part.text)
+    let admitted
+    try {
+      admitted = await admitMedia(robot, secret, parsed)
+    } catch (error) {
+      const message = `处理附件失败：${errorText(error)}`
+      log('warn', `[${robot.id}] ${message}`)
+      setRuntime(robot.id, { lastError: message })
+      try {
+        await sendReply(robot, payload, secret, message)
+      } catch (replyError) {
+        log('warn', `[${robot.id}] 发送附件错误提示失败: ${errorText(replyError)}`)
+      }
+      return
+    }
+    const content = [
+      ...(textParts.length > 0 ? [{ type: 'text', text: textParts.join('\n\n') }] : []),
+      ...admitted.content,
+    ]
+    if (content.length === 0 && admitted.errors.length > 0) {
+      try {
+        await sendReply(robot, payload, secret, admitted.errors.join('\n'))
+      } catch (replyError) {
+        log('warn', `[${robot.id}] 发送附件错误提示失败: ${errorText(replyError)}`)
+      }
+      return
+    }
+    if (content.length === 0) return
+    if (admitted.errors.length > 0) {
+      content.unshift({ type: 'text', text: `部分附件处理失败：\n${admitted.errors.join('\n')}` })
+    }
     setRuntime(robot.id, { lastMessageAt: Date.now() })
     let agent
     try {
@@ -677,7 +1032,8 @@ export function apply(ctx, config = {}) {
     try {
       agent.followup({
         id: messageId,
-        content: [{ type: 'text', text }],
+        role: 'user',
+        content,
         source: { kind: 'user' },
       })
     } catch (error) {
@@ -703,6 +1059,45 @@ export function apply(ctx, config = {}) {
     else reply = result.parts.join('\n\n')
     try {
       await sendReply(robot, payload, secret, reply)
+      const outboundFiles = []
+      const seenNames = new Set()
+      const limit = mediaConfig(robot)
+      const addOutbound = (file) => {
+        if (!file || file.data.length === 0 || file.data.length > limit.maxBytes) return
+        const key = `${file.name}:${file.data.length}`
+        if (seenNames.has(key)) return
+        seenNames.add(key)
+        outboundFiles.push(file)
+      }
+      for (const attachment of result.attachments ?? []) {
+        if (outboundFiles.length >= limit.maxItems) break
+        try {
+          addOutbound(await readAttachmentBytes(attachment))
+        } catch (error) {
+          log('warn', `[${robot.id}] 读取出站附件失败: ${errorText(error)}`)
+        }
+      }
+      const paths = []
+      for (const item of result.deliverables ?? []) paths.push(item)
+      for (const match of reply.matchAll(/!\[[^\]]*\]\(<([^>]+)>\)|!\[[^\]]*\]\(([^)\s]+)\)/g)) {
+        paths.push({ path: match[1] || match[2] })
+      }
+      for (const match of reply.matchAll(/\[[^\]]+\]\(([A-Za-z]:[\\/][^)\s]+|\/[^)\s]+)\)/g)) {
+        paths.push({ path: match[1] })
+      }
+      for (const item of paths) {
+        if (outboundFiles.length >= limit.maxItems) break
+        const path = String(item?.path ?? '').replace(/^<|>$/g, '').trim()
+        if (!path || !isAbsolute(path) || path.includes('..')) continue
+        try {
+          const data = await readFile(path)
+          const mediaType = inferMediaType(data, '', path)
+        addOutbound({ data, name: cleanName(item.name || path, 'file'), mediaType, path })
+        } catch (error) {
+          log('warn', `[${robot.id}] 读取交付文件失败 (${path}): ${errorText(error)}`)
+        }
+      }
+      if (outboundFiles.length > 0) await sendOutboundMedia(robot, payload, secret, outboundFiles)
       setRuntime(robot.id, { lastReplyAt: Date.now(), lastError: undefined })
     } catch (error) {
       const message = `回复发送失败：${errorText(error)}`
@@ -752,13 +1147,34 @@ export function apply(ctx, config = {}) {
     const pending = pendingByTurn.get(`${session.id}:${turn}`)
     if (!pending) return
     if (event.type === 'assistant/message') {
-      const text = textOfBlocks(event.data?.message?.content)
+      const blocks = event.data?.message?.content ?? []
+      const text = textOfBlocks(blocks)
       if (text.trim()) pending.parts.push(text.trim())
+      for (const block of blocks) {
+        if ((block?.type === 'file' || block?.type === 'image') && block.attachment?.attachmentId) {
+          if (!pending.attachments.some(item => item.attachmentId === block.attachment.attachmentId)) {
+            pending.attachments.push(block.attachment)
+          }
+        }
+      }
       return
     }
     const reason = event.data?.reason
     if (reason?.kind === 'error') pending.error ||= reason.error?.message || '模型调用出错'
     finishPending(pending, reason?.kind === 'aborted' ? 'aborted' : 'done')
+  })
+
+  ctx.on('deliverables/presented', (event) => {
+    const turn = event?.turn
+    if (turn === undefined) return
+    const pending = [...pendingByTurn.values()].find(item => item.turn === turn)
+    if (!pending) return
+    for (const file of event.files ?? []) {
+      const path = String(file?.path ?? '').trim()
+      if (path && isAbsolute(path) && !pending.deliverables.some(item => item.path === path)) {
+        pending.deliverables.push({ path, name: cleanName(file.description || path, 'file') })
+      }
+    }
   })
 
   ctx.on('agent/error', ({ agent, turn, error }) => {
@@ -806,8 +1222,11 @@ export function apply(ctx, config = {}) {
       if (req.method !== 'GET') return jsonResponse(res, 405, { ok: false, error: 'Method not allowed' })
       const robots = []
       for (const robot of getRobots()) {
+        const limits = mediaConfig(robot)
         robots.push({
           ...robot,
+          maxMediaBytes: limits.maxBytes,
+          maxMediaItems: limits.maxItems,
           hasSecret: Boolean(await readSecret(robot.id)),
           status: runtime.get(robot.id) ?? { kind: robot.enabled === false ? 'disabled' : 'connecting' },
         })
@@ -855,6 +1274,16 @@ export function apply(ctx, config = {}) {
       if (Object.prototype.hasOwnProperty.call(input, 'timeoutMs')) {
         if (Number(input.timeoutMs) > 0) nextRobot.timeoutMs = Number(input.timeoutMs)
         else delete nextRobot.timeoutMs
+      }
+      if (Object.prototype.hasOwnProperty.call(input, 'maxMediaBytes')) {
+        const maxMediaBytes = Number(input.maxMediaBytes)
+        if (maxMediaBytes > 0) nextRobot.maxMediaBytes = Math.min(Math.floor(maxMediaBytes), 50 * 1024 * 1024)
+        else delete nextRobot.maxMediaBytes
+      }
+      if (Object.prototype.hasOwnProperty.call(input, 'maxMediaItems')) {
+        const maxMediaItems = Number(input.maxMediaItems)
+        if (maxMediaItems > 0) nextRobot.maxMediaItems = Math.min(Math.floor(maxMediaItems), 20)
+        else delete nextRobot.maxMediaItems
       }
       const next = existing
         ? robots.map(r => (r.id === id ? nextRobot : r))

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "DingTalk multi-bot",
-    "description": "Connect multiple DingTalk robots, each with its own workspace, session and persona, over DingTalk Stream mode.",
+    "description": "Connect multiple DingTalk robots with their own workspace, session and persona; receive text, images and files over DingTalk Stream mode.",
     "detail": "docs/DETAIL.md"
   }
 }

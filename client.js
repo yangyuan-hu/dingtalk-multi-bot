@@ -135,6 +135,7 @@ window.__ModuleLoader__.load({
         setForm({
           id: '', name: '', appKey: '', secret: '', workspace: first, sessionId: '',
           persona: '', enabled: true,
+          maxMediaMB: 20, maxMediaItems: 10,
         })
         setCustomWorkspace(workspaces.length === 0)
         setFormError('')
@@ -146,6 +147,8 @@ window.__ModuleLoader__.load({
           id: robot.id, name: robot.name || '', appKey: robot.appKey || '', secret: '',
           workspace: robot.workspace || '', sessionId: robot.sessionId || '',
           persona: robot.persona || '', enabled: robot.enabled !== false,
+          maxMediaMB: Math.round((robot.maxMediaBytes || 20 * 1024 * 1024) / 1024 / 1024),
+          maxMediaItems: robot.maxMediaItems || 10,
         })
         setCustomWorkspace(!workspaces.some(w => samePath(w.path, robot.workspace)))
         setFormError('')
@@ -166,7 +169,11 @@ window.__ModuleLoader__.load({
           const response = await fetch(apiUrl('/api/dingtalk-multi/robot'), {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(form),
+            body: JSON.stringify({
+              ...form,
+              maxMediaBytes: Math.max(1, Math.min(50, Number(form.maxMediaMB) || 20)) * 1024 * 1024,
+              maxMediaItems: Math.max(1, Math.min(20, Number(form.maxMediaItems) || 10)),
+            }),
           })
           const body = await response.json().catch(() => ({}))
           if (!response.ok || body.ok === false) throw new Error(body.error || `HTTP ${response.status}`)
@@ -266,6 +273,16 @@ window.__ModuleLoader__.load({
               onChange: event => patch('persona', event.target.value) }),
             h('span', { className: 'dtm-hint' }, '人设会作为系统提示词只注入这个机器人绑定的会话。'),
           ),
+          h('label', { className: 'dtm-field' },
+            h('span', { className: 'dtm-label' }, '单附件上限（MB）'),
+            h('input', { className: 'dtm-input', type: 'number', min: 1, max: 50, value: form.maxMediaMB,
+              onChange: event => patch('maxMediaMB', event.target.value) }),
+          ),
+          h('label', { className: 'dtm-field' },
+            h('span', { className: 'dtm-label' }, '单条消息附件数上限'),
+            h('input', { className: 'dtm-input', type: 'number', min: 1, max: 20, value: form.maxMediaItems,
+              onChange: event => patch('maxMediaItems', event.target.value) }),
+          ),
           h('label', { className: 'dtm-check' },
             h('input', { type: 'checkbox', checked: form.enabled,
               onChange: event => patch('enabled', event.target.checked) }),
@@ -320,6 +337,9 @@ window.__ModuleLoader__.load({
                   h('dt', null, '人设'),
                   h('dd', { className: robot.persona ? 'dtm-persona' : 'dtm-hint' },
                     robot.persona || '未设置，使用会话默认提示词'),
+                  h('dt', null, '附件限额'),
+                  h('dd', { className: 'dtm-hint' },
+                    `单个 ${Math.round((robot.maxMediaBytes || 20 * 1024 * 1024) / 1024 / 1024)} MB · 单条 ${robot.maxMediaItems || 10} 个`),
                   status.error ? h('dt', null, '状态详情') : null,
                   status.error ? h('dd', { style: { color: 'var(--dsw-alias-state-error-primary)' } }, status.error) : null,
                 ),
