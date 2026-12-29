@@ -56,9 +56,9 @@ function parseCustomGuard(rule) {
     mode = 'allow_only'
     allows = scope[1].split(/[、,，/与和及]+/).map(s => s.trim()).filter(Boolean)
   } else if (text.includes('以外')) {
-    const m = text.match(/([^，。；;\n]+?)以外/)
+    const m = text.match(/(?:关于|回答)([^。；;\n]+?)以外/)
     if (m) {
-      allows = m[1].replace(/^(?:不回答|拒绝回答|禁止回答)(?:任何)?(?:关于)?/, '').split(/[、,，/与和及]+/).map(s => s.trim()).filter(Boolean)
+      allows = m[1].replace(/^(?:任何)?/, '').split(/[、,，/与和及]+/).map(s => s.trim()).filter(Boolean)
       mode = 'allow_only'
     }
   } else if (scope) {
