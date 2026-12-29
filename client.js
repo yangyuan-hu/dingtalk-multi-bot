@@ -135,7 +135,7 @@ window.__ModuleLoader__.load({
         setForm({
           id: '', name: '', appKey: '', secret: '', workspace: first, sessionId: '',
           persona: '', enabled: true,
-          maxMediaMB: 20, maxMediaItems: 10, guardRules: '',
+          maxMediaMB: 20, maxMediaItems: 10, guardRules: '', sessionScope: 'per-user',
         })
         setCustomWorkspace(workspaces.length === 0)
         setFormError('')
@@ -150,6 +150,7 @@ window.__ModuleLoader__.load({
           maxMediaMB: Math.round((robot.maxMediaBytes || 20 * 1024 * 1024) / 1024 / 1024),
           maxMediaItems: robot.maxMediaItems || 10,
           guardRules: Array.isArray(robot.guardRules) ? robot.guardRules.join('\n') : '',
+          sessionScope: robot.sessionScope === 'shared' ? 'shared' : 'per-user',
         })
         setCustomWorkspace(!workspaces.some(w => samePath(w.path, robot.workspace)))
         setFormError('')
@@ -175,6 +176,7 @@ window.__ModuleLoader__.load({
               maxMediaBytes: Math.max(1, Math.min(50, Number(form.maxMediaMB) || 20)) * 1024 * 1024,
               maxMediaItems: Math.max(1, Math.min(20, Number(form.maxMediaItems) || 10)),
               guardRules: String(form.guardRules ?? '').trim(),
+              sessionScope: form.sessionScope,
             }),
           })
           const body = await response.json().catch(() => ({}))
@@ -284,6 +286,15 @@ window.__ModuleLoader__.load({
             h('span', { className: 'dtm-label' }, '单条消息附件数上限'),
             h('input', { className: 'dtm-input', type: 'number', min: 1, max: 20, value: form.maxMediaItems,
               onChange: event => patch('maxMediaItems', event.target.value) }),
+          ),
+          h('label', { className: 'dtm-field dtm-field-wide' },
+            h('span', { className: 'dtm-label' }, '会话隔离'),
+            h('select', { className: 'dtm-select', value: form.sessionScope,
+              onChange: event => patch('sessionScope', event.target.value) },
+              h('option', { value: 'per-user' }, '按钉钉用户隔离（每个用户独立会话，默认）'),
+              h('option', { value: 'shared' }, '所有用户共用一个会话（旧行为）'),
+            ),
+            h('span', { className: 'dtm-hint' }, '选择「已有会话」时始终使用该固定会话；留空自动创建时按此设置决定是否为每位用户创建独立会话。'),
           ),
           h('label', { className: 'dtm-field dtm-field-wide' },
             h('span', { className: 'dtm-label' }, '附加安全规则（每行一条，可选）'),

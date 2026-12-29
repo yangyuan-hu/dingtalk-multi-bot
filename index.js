@@ -82,8 +82,18 @@ function shortId(prefix = 'bot') {
   return `${prefix}-${randomBytes(4).toString('hex')}`
 }
 
-function autoSessionId(robotId) {
-  return `dt-${createHash('sha256').update(String(robotId)).digest('hex').slice(0, 24)}`
+function autoSessionId(robotId, userKey) {
+  const seed = userKey ? `${robotId}|${userKey}` : String(robotId)
+  return `dt-${createHash('sha256').update(seed).digest('hex').slice(0, 24)}`
+}
+
+function inboundUserKey(payload) {
+  const raw = firstString(payload, [
+    'senderStaffId', 'senderUserid', 'senderUserId', 'senderId',
+    'staffId', 'userid', 'userId', 'unionId', 'openId',
+  ])
+  if (!raw) return ''
+  return raw.replace(/[^A-Za-z0-9._@-]/g, '_').slice(0, 120)
 }
 
 function errorText(error) {
@@ -724,13 +734,14 @@ export function apply(ctx, config = {}) {
     return created.id
   }
 
-  async function ensureAgent(robot) {
-    let sessionId = String(robot.sessionId ?? '').trim() || runtime.get(robot.id)?.sessionId || autoSessionId(robot.id)
+  async function ensureAgent(robot, userKey) {
+    const fixedSession = String(robot.sessionId ?? '').trim()
+    const sessionId = fixedSession || (robot.sessionScope === 'shared' ? autoSessionId(robot.id) : autoSessionId(robot.id, userKey))
     let agent = ctx.agents.get(sessionId)
     if (agent) return agent
     const stored = await ctx.sessionPersistence.stat(sessionId)
     if (!stored) {
-      if (String(robot.sessionId ?? '').trim()) {
+      if (fixedSession) {
         throw new Error(`会话不存在：${sessionId}`)
       }
       const workspaceId = await ensureWorkspaceId(robot)
@@ -1045,12 +1056,13 @@ export function apply(ctx, config = {}) {
     if (admitted.errors.length > 0) {
       content.unshift({ type: 'text', text: `部分附件处理失败：\n${admitted.errors.join('\n')}` })
     }
-    setRuntime(robot.id, { lastMessageAt: Date.now() })
+    const userKey = inboundUserKey(payload)
+    setRuntime(robot.id, { lastMessageAt: Date.now(), ...(userKey ? { lastUserKey: userKey } : {}) })
     let agent
     try {
-      agent = await ensureAgent(robot)
+      agent = await ensureAgent(robot, userKey)
       applyPersona(agent, robot)
-      setRuntime(robot.id, { sessionId: agent.id })
+      setRuntime(robot.id, { sessionId: agent.id, ...(userKey ? { lastUserKey: userKey } : {}) })
     } catch (error) {
       const message = `无法打开机器人绑定的会话：${errorText(error)}`
       log('error', `[${robot.id}] ${message}`)
@@ -1227,8 +1239,10 @@ export function apply(ctx, config = {}) {
   ctx.on('agent/created', ({ agent }) => {
     const robot = getRobots().find((item) => {
       if (!item || item.enabled === false) return false
-      const bound = String(item.sessionId ?? '').trim() || autoSessionId(item.id)
-      return bound === agent.id
+      const fixed = String(item.sessionId ?? '').trim()
+      if (fixed) return fixed === agent.id
+      if (item.sessionScope === 'shared') return autoSessionId(item.id) === agent.id
+      return agent.id.startsWith(`dt-${createHash('sha256').update(`${item.id}|`).digest('hex').slice(0, 24)}`)
     })
     if (robot) applyPersona(agent, robot)
   })
@@ -1327,6 +1341,10 @@ export function apply(ctx, config = {}) {
         if (maxMediaItems > 0) nextRobot.maxMediaItems = Math.min(Math.floor(maxMediaItems), 20)
         else delete nextRobot.maxMediaItems
       }
+      if (Object.prototype.hasOwnProperty.call(input, 'sessionScope')) {
+        if (input.sessionScope === 'shared') nextRobot.sessionScope = 'shared'
+        else delete nextRobot.sessionScope
+      }
       if (Object.prototype.hasOwnProperty.call(input, 'guardRules')) {
         const rules = Array.isArray(input.guardRules)
           ? input.guardRules.map(rule => String(rule ?? '').trim()).filter(Boolean).slice(0, 50)
@@ -1374,9 +1392,20 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => {
     for (const robot of getRobots()) {
       if (!robot?.id) continue
-      const bound = String(robot.sessionId ?? '').trim() || autoSessionId(robot.id)
-      const live = ctx.agents.get(bound)
-      if (live && robot.enabled !== false) applyPersona(live, robot)
+      const fixed = String(robot.sessionId ?? '').trim()
+      if (fixed) {
+        const live = ctx.agents.get(fixed)
+        if (live && robot.enabled !== false) applyPersona(live, robot)
+      } else {
+        const prefix = robot.sessionScope === 'shared'
+          ? autoSessionId(robot.id)
+          : `dt-${createHash('sha256').update(`${robot.id}|`).digest('hex').slice(0, 24)}`
+        for (const agent of ctx.agents.values()) {
+          if ((agent.id === prefix || agent.id.startsWith(prefix)) && robot.enabled !== false) {
+            applyPersona(agent, robot)
+          }
+        }
+      }
       void startRobot(robot).catch((error) => {
         setRuntime(robot.id, { kind: 'error', error: errorText(error) })
         log('error', `[${robot.id}] 启动失败: ${errorText(error)}`)
