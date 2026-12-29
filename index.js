@@ -67,14 +67,24 @@ function parseCustomGuard(rule) {
   return { text, mode, allows, denies }
 }
 
-function customGuardVerdict(rules, text) {
+const ALLOW_SYNONYMS = {
+  '店铺': ['店铺', '店', 'shop', 'tk店', 'tiktok店', '小店', '号店', '开店', '店铺运营'],
+  '账号': ['账号', '帐号', 'account', '登录', '密码'],
+}
+
+function customGuardVerdict(rules, text, options = {}) {
   const question = String(text ?? '').trim()
-  if (!question) return undefined
+  if (!question || options.soft === true) return undefined
+  const lower = question.toLowerCase()
   for (const rule of rules) {
     const parsed = parseCustomGuard(rule)
     if (!parsed) continue
     if (parsed.mode === 'allow_only') {
-      const allowed = parsed.allows.some(keyword => keyword && question.includes(keyword))
+      const allowed = parsed.allows.some(keyword => {
+        if (!keyword) return false
+        const variants = ALLOW_SYNONYMS[keyword] ?? [keyword]
+        return variants.some(variant => lower.includes(String(variant).toLowerCase()))
+      })
       if (!allowed) return { reply: DEFAULT_CUSTOM_DENY_REPLY, rule: parsed.text }
     } else if (parsed.denies.length > 0) {
       const denied = parsed.denies.some(keyword => keyword && question.includes(keyword))
@@ -1058,7 +1068,11 @@ export function apply(ctx, config = {}) {
     }
     const textParts = parsed.parts.filter(part => part.type === 'text').map(part => part.text)
     const combinedText = textParts.join('\n\n')
-    const customVerdict = customGuardVerdict(getGuardRules(robot).slice(DEFAULT_GUARD_RULES.length), combinedText)
+    const customVerdict = customGuardVerdict(
+      getGuardRules(robot).slice(DEFAULT_GUARD_RULES.length),
+      combinedText,
+      { soft: robot.guardMode === 'soft' },
+    )
     if (customVerdict) {
       log('warn', `[${robot.id}] 命中附加规则: ${customVerdict.rule}`)
       try {
@@ -1398,6 +1412,10 @@ export function apply(ctx, config = {}) {
         const maxMediaItems = Number(input.maxMediaItems)
         if (maxMediaItems > 0) nextRobot.maxMediaItems = Math.min(Math.floor(maxMediaItems), 20)
         else delete nextRobot.maxMediaItems
+      }
+      if (Object.prototype.hasOwnProperty.call(input, 'guardMode')) {
+        if (input.guardMode === 'soft') nextRobot.guardMode = 'soft'
+        else delete nextRobot.guardMode
       }
       if (Object.prototype.hasOwnProperty.call(input, 'sessionScope')) {
         if (input.sessionScope === 'shared') nextRobot.sessionScope = 'shared'

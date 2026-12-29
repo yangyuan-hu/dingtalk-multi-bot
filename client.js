@@ -135,7 +135,7 @@ window.__ModuleLoader__.load({
         setForm({
           id: '', name: '', appKey: '', secret: '', workspace: first, sessionId: '',
           persona: '', enabled: true,
-          maxMediaMB: 20, maxMediaItems: 10, guardRules: '', sessionScope: 'per-user',
+          maxMediaMB: 20, maxMediaItems: 10, guardRules: '', guardMode: 'strict', sessionScope: 'per-user',
         })
         setCustomWorkspace(workspaces.length === 0)
         setFormError('')
@@ -150,6 +150,7 @@ window.__ModuleLoader__.load({
           maxMediaMB: Math.round((robot.maxMediaBytes || 20 * 1024 * 1024) / 1024 / 1024),
           maxMediaItems: robot.maxMediaItems || 10,
           guardRules: Array.isArray(robot.guardRules) ? robot.guardRules.join('\n') : '',
+          guardMode: robot.guardMode === 'soft' ? 'soft' : 'strict',
           sessionScope: robot.sessionScope === 'shared' ? 'shared' : 'per-user',
         })
         setCustomWorkspace(!workspaces.some(w => samePath(w.path, robot.workspace)))
@@ -176,6 +177,7 @@ window.__ModuleLoader__.load({
               maxMediaBytes: Math.max(1, Math.min(50, Number(form.maxMediaMB) || 20)) * 1024 * 1024,
               maxMediaItems: Math.max(1, Math.min(20, Number(form.maxMediaItems) || 10)),
               guardRules: String(form.guardRules ?? '').trim(),
+              guardMode: form.guardMode,
               sessionScope: form.sessionScope,
             }),
           })
@@ -295,6 +297,14 @@ window.__ModuleLoader__.load({
               h('option', { value: 'shared' }, '所有用户共用一个会话（旧行为）'),
             ),
             h('span', { className: 'dtm-hint' }, '选择「已有会话」时始终使用该固定会话；留空自动创建时按此设置决定是否为每位用户创建独立会话。'),
+          ),
+          h('label', { className: 'dtm-field dtm-field-wide' },
+            h('span', { className: 'dtm-label' }, '附加规则执行方式'),
+            h('select', { className: 'dtm-select', value: form.guardMode,
+              onChange: event => patch('guardMode', event.target.value) },
+              h('option', { value: 'strict' }, '硬拦截（默认：范围类规则直接拒绝，不调用模型）'),
+              h('option', { value: 'soft' }, '仅提示词（只写入系统提示词，由模型自行遵守）'),
+            ),
           ),
           h('label', { className: 'dtm-field dtm-field-wide' },
             h('span', { className: 'dtm-label' }, '附加安全规则（每行一条，可选）'),
