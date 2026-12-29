@@ -135,7 +135,7 @@ window.__ModuleLoader__.load({
         setForm({
           id: '', name: '', appKey: '', secret: '', workspace: first, sessionId: '',
           persona: '', enabled: true,
-          maxMediaMB: 20, maxMediaItems: 10,
+          maxMediaMB: 20, maxMediaItems: 10, guardRules: '',
         })
         setCustomWorkspace(workspaces.length === 0)
         setFormError('')
@@ -149,6 +149,7 @@ window.__ModuleLoader__.load({
           persona: robot.persona || '', enabled: robot.enabled !== false,
           maxMediaMB: Math.round((robot.maxMediaBytes || 20 * 1024 * 1024) / 1024 / 1024),
           maxMediaItems: robot.maxMediaItems || 10,
+          guardRules: Array.isArray(robot.guardRules) ? robot.guardRules.join('\n') : '',
         })
         setCustomWorkspace(!workspaces.some(w => samePath(w.path, robot.workspace)))
         setFormError('')
@@ -173,6 +174,7 @@ window.__ModuleLoader__.load({
               ...form,
               maxMediaBytes: Math.max(1, Math.min(50, Number(form.maxMediaMB) || 20)) * 1024 * 1024,
               maxMediaItems: Math.max(1, Math.min(20, Number(form.maxMediaItems) || 10)),
+              guardRules: String(form.guardRules ?? '').trim(),
             }),
           })
           const body = await response.json().catch(() => ({}))
@@ -282,6 +284,13 @@ window.__ModuleLoader__.load({
             h('span', { className: 'dtm-label' }, '单条消息附件数上限'),
             h('input', { className: 'dtm-input', type: 'number', min: 1, max: 20, value: form.maxMediaItems,
               onChange: event => patch('maxMediaItems', event.target.value) }),
+          ),
+          h('label', { className: 'dtm-field dtm-field-wide' },
+            h('span', { className: 'dtm-label' }, '附加安全规则（每行一条，可选）'),
+            h('textarea', { className: 'dtm-textarea', value: form.guardRules,
+              placeholder: '例如：不回答任何关于账号、订单以外的问题。',
+              onChange: event => patch('guardRules', event.target.value) }),
+            h('span', { className: 'dtm-hint' }, '内置保密与防配置泄露规则始终生效，这里只追加本机器人的额外规则。'),
           ),
           h('label', { className: 'dtm-check' },
             h('input', { type: 'checkbox', checked: form.enabled,

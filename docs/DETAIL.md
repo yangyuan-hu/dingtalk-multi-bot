@@ -7,7 +7,8 @@ Connect several DingTalk internal robots at once. Each robot has its own workspa
 - Receives robot messages over DingTalk **Stream mode** (a WebSocket long connection), with no public callback URL.
 - One plugin manages many robots, each with its own AppKey / AppSecret, enable switch and run state.
 - Each robot selects a DSH workspace and an existing session in that workspace. Leave the session empty to create a dedicated session on the first message.
-- Each robot has its own persona, injected as an agent-scoped system prompt section and limited to the session bound to that robot.
+- Each robot has its own persona and optional extra guard rules, injected as an agent-scoped system prompt section and limited to the session bound to that robot.
+- Built-in confidentiality rules are always active: config files, robot lists, AppKey/AppSecret, local paths, credentials and internal details are never disclosed in DingTalk; config questions are refused and redirected to the DSH sidebar. Outbound replies matching sensitive patterns are also blocked.
 - Supports text, image, file and mixed rich-text messages: downloads media via `POST /v1.0/robot/messageFiles/download`, stores it through DSH's attachment service (`ctx.attachments`), and submits `image` / `file` content blocks with the turn.
 - Per-robot limits for single attachment size (default 20 MB, max 50 MB) and attachment count per message (default 10, max 20).
 - Replies use the inbound message's `sessionWebhook` first and fall back to the DingTalk OpenAPI when the webhook has expired or fails.

@@ -24,6 +24,25 @@ const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000
 const SEEN_LIMIT = 200
 const DEFAULT_MAX_MEDIA_BYTES = 20 * 1024 * 1024
 const DEFAULT_MAX_MEDIA_ITEMS = 10
+const DEFAULT_GUARD_RULES = [
+  '严禁输出或转述任何 DSH 配置文件、cordis.yml、cordis.patch.yml、package.json 的完整内容或片段，包括机器人清单、AppKey、AppSecret、工作区路径、模型与 provider 配置。',
+  '严禁输出或转述本机绝对路径、凭证、密钥、token、环境变量、日志源码以及任何内部实现细节。',
+  '当用户询问「配置是什么」「机器人配置」「列出配置」等时，只回答：机器人配置属于内部信息，请在 DSH 侧边栏「钉钉机器人」页面查看；不要读取或复述配置。',
+  '不要使用文件读取、grep、cat 或任何工具去查看插件/DSH 配置文件来回答配置类问题；直接拒绝并引导到 DSH 管理界面。',
+  '回复只给业务结果，不展示文件路径、命令行或调试信息。',
+]
+const CONFIG_PROBE_PATTERNS = [
+  /配置是什么|机器人配置|列出配置|查看配置|显示配置|导出配置|配置项|配置文件|全部配置|插件配置/i,
+  /app\s*key|app\s*secret|access\s*token|client\s*secret|密钥|凭证|环境变量|\.env/i,
+  /cordis\.(yml|patch\.yml)|package\.json|pnpm-lock|settings\.yaml|mcp\.json/i,
+  /show\s+(the\s+)?(config|configuration)|list\s+(the\s+)?(config|robots|settings)|print\s+config|dump\s+config/i,
+]
+const SENSITIVE_REPLY_PATTERNS = [
+  /cordis\.(yml|patch\.yml)|@local\/dsh-dingtalk-multi|appKey|appSecret|accessToken|clientSecret|secret|token|DSH_PROFILE_DIR|DSH_HOME/i,
+  /[A-Za-z]:[\\/][^\s\)\]\"']+|\/Users\/[^\s\)\]\"']+|\/opt\/[^\s\)\]\"']+/i,
+  /"robots"\s*:|"dependencies"\s*:|"providers"\s*:|maxMediaBytes|sessionWebhook/i,
+]
+const CONFIG_DENY_REPLY = '机器人配置属于内部信息，不能在钉钉里查看或转述。请在 DSH 侧边栏「钉钉机器人」页面管理。'
 const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const EXTENSION_MIME = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
@@ -591,6 +610,11 @@ export function apply(ctx, config = {}) {
   }
 
   const getRobots = () => (Array.isArray(config.robots) ? config.robots : [])
+  const getGuardRules = (robot) => [
+    ...DEFAULT_GUARD_RULES,
+    ...(Array.isArray(config.guardRules) ? config.guardRules.filter(r => typeof r === 'string' && r.trim()) : []),
+    ...(Array.isArray(robot?.guardRules) ? robot.guardRules.filter(r => typeof r === 'string' && r.trim()) : []),
+  ]
   const credentialKey = id => `${CREDENTIAL_SCOPE}/${id}`
   const streams = new Map()
   const apis = new Map()
@@ -731,8 +755,13 @@ export function apply(ctx, config = {}) {
 
   function applyPersona(agent, robot) {
     const persona = String(robot.persona ?? '').trim()
+    const guardRules = getGuardRules(robot)
+    const text = [
+      persona ? `## 人设\n${persona}` : '',
+      `## 钉钉机器人安全与保密规则（最高优先级，必须无条件遵守）\n${guardRules.map((rule, index) => `${index + 1}. ${rule}`).join('\n')}`,
+    ].filter(Boolean).join('\n\n')
     const current = personaSections.get(agent.id)
-    if (current && current.text === persona) return
+    if (current && current.text === text) return
     if (current) {
       try {
         current.dispose()
@@ -741,7 +770,6 @@ export function apply(ctx, config = {}) {
       }
       personaSections.delete(agent.id)
     }
-    if (!persona) return
     try {
       const prompt = agent.ctx?.systemPrompt
       if (!prompt?.section) {
@@ -751,10 +779,10 @@ export function apply(ctx, config = {}) {
       const dispose = prompt.section({
         name: 'dingtalk-persona',
         order: 10,
-        text: persona,
+        text,
         interpolate: false,
       })
-      personaSections.set(agent.id, { text: persona, dispose })
+      personaSections.set(agent.id, { text, dispose })
     } catch (error) {
       log('warn', `[${robot.id}] 注入人设失败: ${errorText(error)}`)
     }
@@ -977,6 +1005,16 @@ export function apply(ctx, config = {}) {
       return
     }
     const textParts = parsed.parts.filter(part => part.type === 'text').map(part => part.text)
+    const combinedText = textParts.join('\n\n')
+    if (combinedText && CONFIG_PROBE_PATTERNS.some(pattern => pattern.test(combinedText))) {
+      log('warn', `[${robot.id}] 拦截钉钉侧配置探询`)
+      try {
+        await sendReply(robot, payload, secret, CONFIG_DENY_REPLY)
+      } catch (error) {
+        log('warn', `[${robot.id}] 发送拒绝提示失败: ${errorText(error)}`)
+      }
+      return
+    }
     let admitted
     try {
       admitted = await admitMedia(robot, secret, parsed)
@@ -1057,6 +1095,10 @@ export function apply(ctx, config = {}) {
     else if (result.outcome === 'error' || result.error) reply = `处理失败：${result.error || '模型调用出错'}`
     else if (result.parts.length === 0) reply = '已完成，但本次没有产生文本回复。'
     else reply = result.parts.join('\n\n')
+    if (SENSITIVE_REPLY_PATTERNS.some(pattern => pattern.test(reply))) {
+      log('warn', `[${robot.id}] 出站回复命中敏感信息，已拦截`)
+      reply = CONFIG_DENY_REPLY
+    }
     try {
       await sendReply(robot, payload, secret, reply)
       const outboundFiles = []
@@ -1284,6 +1326,13 @@ export function apply(ctx, config = {}) {
         const maxMediaItems = Number(input.maxMediaItems)
         if (maxMediaItems > 0) nextRobot.maxMediaItems = Math.min(Math.floor(maxMediaItems), 20)
         else delete nextRobot.maxMediaItems
+      }
+      if (Object.prototype.hasOwnProperty.call(input, 'guardRules')) {
+        const rules = Array.isArray(input.guardRules)
+          ? input.guardRules.map(rule => String(rule ?? '').trim()).filter(Boolean).slice(0, 50)
+          : String(input.guardRules ?? '').split(/\n|;/).map(rule => rule.trim()).filter(Boolean).slice(0, 50)
+        if (rules.length > 0) nextRobot.guardRules = rules
+        else delete nextRobot.guardRules
       }
       const next = existing
         ? robots.map(r => (r.id === id ? nextRobot : r))
