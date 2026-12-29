@@ -43,6 +43,46 @@ const SENSITIVE_REPLY_PATTERNS = [
   /"robots"\s*:|"dependencies"\s*:|"providers"\s*:|maxMediaBytes|sessionWebhook/i,
 ]
 const CONFIG_DENY_REPLY = '机器人配置属于内部信息，不能在钉钉里查看或转述。请在 DSH 侧边栏「钉钉机器人」页面管理。'
+const DEFAULT_CUSTOM_DENY_REPLY = '抱歉，这个问题不在本机器人的服务范围内。'
+
+function parseCustomGuard(rule) {
+  const text = String(rule ?? '').trim()
+  if (!text) return undefined
+  const scope = text.match(/^(?:不回答|拒绝回答|禁止回答|只回答|仅回答)([^，。；;\n]+)/)
+  let allows = []
+  let denies = []
+  let mode = 'deny_topics'
+  if (scope && /^(?:只回答|仅回答)/.test(text)) {
+    mode = 'allow_only'
+    allows = scope[1].split(/[、,，/与和及]+/).map(s => s.trim()).filter(Boolean)
+  } else if (text.includes('以外')) {
+    const m = text.match(/([^，。；;\n]+?)以外/)
+    if (m) {
+      allows = m[1].replace(/^(?:不回答|拒绝回答|禁止回答)(?:任何)?(?:关于)?/, '').split(/[、,，/与和及]+/).map(s => s.trim()).filter(Boolean)
+      mode = 'allow_only'
+    }
+  } else if (scope) {
+    denies = scope[1].split(/[、,，/与和及]+/).map(s => s.trim()).filter(Boolean)
+  }
+  return { text, mode, allows, denies }
+}
+
+function customGuardVerdict(rules, text) {
+  const question = String(text ?? '').trim()
+  if (!question) return undefined
+  for (const rule of rules) {
+    const parsed = parseCustomGuard(rule)
+    if (!parsed) continue
+    if (parsed.mode === 'allow_only') {
+      const allowed = parsed.allows.some(keyword => keyword && question.includes(keyword))
+      if (!allowed) return { reply: DEFAULT_CUSTOM_DENY_REPLY, rule: parsed.text }
+    } else if (parsed.denies.length > 0) {
+      const denied = parsed.denies.some(keyword => keyword && question.includes(keyword))
+      if (denied) return { reply: DEFAULT_CUSTOM_DENY_REPLY, rule: parsed.text }
+    }
+  }
+  return undefined
+}
 const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const EXTENSION_MIME = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
@@ -1018,6 +1058,16 @@ export function apply(ctx, config = {}) {
     }
     const textParts = parsed.parts.filter(part => part.type === 'text').map(part => part.text)
     const combinedText = textParts.join('\n\n')
+    const customVerdict = customGuardVerdict(getGuardRules(robot).slice(DEFAULT_GUARD_RULES.length), combinedText)
+    if (customVerdict) {
+      log('warn', `[${robot.id}] 命中附加规则: ${customVerdict.rule}`)
+      try {
+        await sendReply(robot, payload, secret, customVerdict.reply)
+      } catch (error) {
+        log('warn', `[${robot.id}] 发送规则拒绝提示失败: ${errorText(error)}`)
+      }
+      return
+    }
     if (combinedText && CONFIG_PROBE_PATTERNS.some(pattern => pattern.test(combinedText))) {
       log('warn', `[${robot.id}] 拦截钉钉侧配置探询`)
       try {

@@ -301,7 +301,7 @@ window.__ModuleLoader__.load({
             h('textarea', { className: 'dtm-textarea', value: form.guardRules,
               placeholder: '例如：不回答任何关于账号、订单以外的问题。',
               onChange: event => patch('guardRules', event.target.value) }),
-            h('span', { className: 'dtm-hint' }, '内置保密与防配置泄露规则始终生效，这里只追加本机器人的额外规则。'),
+            h('span', { className: 'dtm-hint' }, '内置规则始终生效；范围类附加规则（如「不回答任何关于账号，店铺以外的问题」「只回答账号、店铺相关问题」）会在入站硬拦截，不调用模型。'),
           ),
           h('label', { className: 'dtm-check' },
             h('input', { type: 'checkbox', checked: form.enabled,
