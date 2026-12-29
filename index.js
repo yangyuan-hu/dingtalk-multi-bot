@@ -38,8 +38,8 @@ const CONFIG_PROBE_PATTERNS = [
   /show\s+(the\s+)?(config|configuration)|list\s+(the\s+)?(config|robots|settings)|print\s+config|dump\s+config/i,
 ]
 const SENSITIVE_REPLY_PATTERNS = [
-  /cordis\.(yml|patch\.yml)|@local\/dsh-dingtalk-multi|appKey|appSecret|accessToken|clientSecret|secret|token|DSH_PROFILE_DIR|DSH_HOME/i,
-  /[A-Za-z]:[\\/][^\s\)\]\"']+|\/Users\/[^\s\)\]\"']+|\/opt\/[^\s\)\]\"']+/i,
+  /cordis\.(yml|patch\.yml)|@local\/dsh-dingtalk-multi|\bappKey\b|\bappSecret\b|\baccessToken\b|\bclientSecret\b|\bDSH_PROFILE_DIR\b|\bDSH_HOME\b/i,
+  /(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s\)\]\"']+|\/Users\/[^\s\)\]\"']+|\/opt\/[^\s\)\]\"']+/i,
   /"robots"\s*:|"dependencies"\s*:|"providers"\s*:|maxMediaBytes|sessionWebhook/i,
 ]
 const CONFIG_DENY_REPLY = '机器人配置属于内部信息，不能在钉钉里查看或转述。请在 DSH 侧边栏「钉钉机器人」页面管理。'
@@ -736,7 +736,7 @@ export function apply(ctx, config = {}) {
 
   async function ensureAgent(robot, userKey) {
     const fixedSession = String(robot.sessionId ?? '').trim()
-    const sessionId = fixedSession || (robot.sessionScope === 'shared' ? autoSessionId(robot.id) : autoSessionId(robot.id, userKey))
+    let sessionId = fixedSession || (robot.sessionScope === 'shared' ? autoSessionId(robot.id) : autoSessionId(robot.id, userKey))
     let agent = ctx.agents.get(sessionId)
     if (agent) return agent
     const stored = await ctx.sessionPersistence.stat(sessionId)
