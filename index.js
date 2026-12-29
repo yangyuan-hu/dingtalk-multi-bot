@@ -833,14 +833,15 @@ export function apply(ctx, config = {}) {
     })
   }
 
-  function enqueue(robotId, task) {
-    const previous = queues.get(robotId) ?? Promise.resolve()
+  /** Serialize only within one session; different users/sessions run in parallel. */
+  function enqueue(queueKey, task) {
+    const previous = queues.get(queueKey) ?? Promise.resolve()
     const next = previous.then(task, task).catch((error) => {
-      log('error', `[${robotId}] 队列任务失败: ${errorText(error)}`)
+      log('error', `[${queueKey}] 队列任务失败: ${errorText(error)}`)
     })
-    queues.set(robotId, next)
+    queues.set(queueKey, next)
     void next.finally(() => {
-      if (queues.get(robotId) === next) queues.delete(robotId)
+      if (queues.get(queueKey) === next) queues.delete(queueKey)
     })
     return next
   }
@@ -1176,7 +1177,14 @@ export function apply(ctx, config = {}) {
       log,
       onStatus: (kind, error) => setRuntime(robot.id, { kind, error }),
       onMessage: async (payload) => {
-        void enqueue(robot.id, () => processInbound(robot, secret, payload))
+        const fixedSession = String(robot.sessionId ?? '').trim()
+        const userKey = inboundUserKey(payload)
+        const queueKey = fixedSession
+          ? `${robot.id}|fixed|${fixedSession}`
+          : (robot.sessionScope === 'shared' || !userKey
+            ? `${robot.id}|shared`
+            : `${robot.id}|user|${userKey}`)
+        void enqueue(queueKey, () => processInbound(robot, secret, payload))
       },
     })
     streams.set(robot.id, stream)
