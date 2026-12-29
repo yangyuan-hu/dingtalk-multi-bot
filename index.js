@@ -1400,7 +1400,7 @@ export function apply(ctx, config = {}) {
         const prefix = robot.sessionScope === 'shared'
           ? autoSessionId(robot.id)
           : `dt-${createHash('sha256').update(`${robot.id}|`).digest('hex').slice(0, 24)}`
-        for (const agent of ctx.agents.values()) {
+        for (const agent of ctx.agents.list?.() ?? []) {
           if ((agent.id === prefix || agent.id.startsWith(prefix)) && robot.enabled !== false) {
             applyPersona(agent, robot)
           }
